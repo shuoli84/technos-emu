@@ -1,0 +1,23 @@
+[workspace]
+
+[package]
+name = "technos-emu"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Pure-Rust Technos Japan 68000 arcade emulator core (Shadow Force: M68000, Z80, YM2151, OKI MSM6295, TJ-002/004/005 video)"
+repository = "https://github.com/shuoli84/technos-emu"
+homepage = "https://github.com/shuoli84/technos-emu"
+readme = "README.md"
+keywords = ["emulator", "arcade", "technos", "m68k", "wasm"]
+categories = ["emulators", "wasm", "games"]
+
+[features]
+default = []
+rom-loader = ["dep:crc32fast", "dep:zip"]
+
+[dependencies]
+r68k = "0.2"
+z80emu = { version = "0.6", default-features = false }
+crc32fast = { version = "1", optional = true }
+zip = { version = "2", default-features = false, features = ["deflate"], optional = true }
