@@ -6,14 +6,17 @@
 //! - `shadfrcej` — Shadow Force - Henshin Ninja (Japan, Version 2, 3-button)
 
 #[cfg(feature = "rom-loader")]
+use crate::manifest::{ManifestRegion, TechnosManifest};
+#[cfg(feature = "rom-loader")]
 use std::collections::HashMap;
 #[cfg(feature = "rom-loader")]
-use std::io::{Read, Seek};
+use std::io::{Read, Seek, SeekFrom};
 use std::sync::Arc;
 
 pub const ENGINE_THEME_ID: &str = "technos-arcade";
 const CACHE_MAGIC: &[u8; 8] = b"TSF1\0\0\0\0";
-const CACHE_VERSION: u32 = 1;
+const CACHE_VERSION_V1: u32 = 1;
+const CACHE_VERSION_V2: u32 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TechnosBoardConfig {
@@ -32,9 +35,38 @@ impl Default for TechnosBoardConfig {
     }
 }
 
+/// Data-driven title-screen thumbnail capture schedule (used by host frontends at mount time).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PreviewHint {
+    /// Optional frame at which to pulse `SYS_COIN1` for 8 frames.
+    pub coin_frame: Option<u32>,
+    /// Frame at which to begin richness sampling.
+    pub sample_start: u32,
+    /// Maximum preview frames to execute.
+    pub max_frames: u32,
+    /// Sampling interval in frames.
+    pub sample_step: u32,
+}
+
+impl PreviewHint {
+    pub const DEFAULT: Self = Self {
+        coin_frame: None,
+        sample_start: 1900,
+        max_frames: 1980,
+        sample_step: 20,
+    };
+}
+
+impl Default for PreviewHint {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
 #[derive(Clone)]
 pub struct PreparedTechnosCartridge {
     pub config: TechnosBoardConfig,
+    pub preview_hint: PreviewHint,
     pub rom_hash: u64,
     pub default_id: String,
     pub default_name: String,
@@ -59,8 +91,18 @@ impl PreparedTechnosCartridge {
         u8::from(self.config.six_button)
     }
 
+    pub fn encode_v2_trailer(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(16);
+        let coin_raw = self.preview_hint.coin_frame.unwrap_or(u32::MAX);
+        out.extend_from_slice(&coin_raw.to_le_bytes());
+        out.extend_from_slice(&self.preview_hint.sample_start.to_le_bytes());
+        out.extend_from_slice(&self.preview_hint.max_frames.to_le_bytes());
+        out.extend_from_slice(&self.preview_hint.sample_step.to_le_bytes());
+        out
+    }
+
     pub fn encode(&self) -> Vec<u8> {
-        let total = 64
+        let total = 96
             + self.default_id.len()
             + self.default_name.len()
             + self.default_label.len()
@@ -73,7 +115,7 @@ impl PreparedTechnosCartridge {
             + self.oki_rom.len();
         let mut out = Vec::with_capacity(total);
         out.extend_from_slice(CACHE_MAGIC);
-        out.extend_from_slice(&CACHE_VERSION.to_le_bytes());
+        out.extend_from_slice(&CACHE_VERSION_V2.to_le_bytes());
         out.push(self.config_flags_byte());
         out.push(self.config.default_dsw1);
         out.push(self.config.default_dsw2);
@@ -99,6 +141,7 @@ impl PreparedTechnosCartridge {
             out.extend_from_slice(&(sec.len() as u32).to_le_bytes());
             out.extend_from_slice(sec);
         }
+        out.extend_from_slice(&self.encode_v2_trailer());
         out
     }
 
@@ -107,7 +150,7 @@ impl PreparedTechnosCartridge {
             return Err("无效的 TSF1 缓存头".into());
         }
         let ver = u32::from_le_bytes([data[8], data[9], data[10], data[11]]);
-        if ver != CACHE_VERSION {
+        if ver != CACHE_VERSION_V1 && ver != CACHE_VERSION_V2 {
             return Err(format!("不支持的 TSF1 缓存版本：{ver}"));
         }
         let flags = data[12];
@@ -155,12 +198,27 @@ impl PreparedTechnosCartridge {
         let tiles_rom = read_blob(&mut pos)?;
         let oki_rom = read_blob(&mut pos)?;
 
+        let mut preview_hint = PreviewHint::DEFAULT;
+        if ver >= CACHE_VERSION_V2 && pos + 16 <= data.len() {
+            let coin_raw = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
+            let sample_start = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap());
+            let max_frames = u32::from_le_bytes(data[pos + 8..pos + 12].try_into().unwrap());
+            let sample_step = u32::from_le_bytes(data[pos + 12..pos + 16].try_into().unwrap());
+            preview_hint = PreviewHint {
+                coin_frame: (coin_raw != u32::MAX).then_some(coin_raw),
+                sample_start,
+                max_frames: max_frames.max(30),
+                sample_step: sample_step.max(1),
+            };
+        }
+
         Ok(Self {
             config: TechnosBoardConfig {
                 six_button: (flags & 1) != 0,
                 default_dsw1,
                 default_dsw2,
             },
+            preview_hint,
             rom_hash,
             default_id,
             default_name,
@@ -224,16 +282,45 @@ fn fnv1a_64(slices: &[&[u8]]) -> u64 {
     h
 }
 
-/// Parses a standard MAME `shadfrce.zip` / `shadfrceu.zip` / `shadfrcej.zip` archive.
+/// Parses a Technos `.zip` ROM or self-describing `.tsf` (`TSF1`) cartridge.
 #[cfg(feature = "rom-loader")]
 pub fn prepare_from_reader<R: Read + Seek>(
     reader: R,
     filename: &str,
 ) -> Result<PreparedTechnosCartridge, String> {
-    let mut archive =
-        zip::ZipArchive::new(reader).map_err(|e| format!("无法解析 ZIP 文件 `{filename}`：{e}"))?;
+    prepare_from_reader_with_manifest(reader, filename, None)
+}
+
+/// Parses a Technos `.zip` ROM or `.tsf` (`TSF1`) cartridge with an optional external
+/// `technos-manifest/v1` JSON string so new games, regional variants, translations, or hacks
+/// can be shipped purely as data without modifying the emulator binary.
+#[cfg(feature = "rom-loader")]
+pub fn prepare_from_reader_with_manifest<R: Read + Seek>(
+    mut reader: R,
+    filename: &str,
+    external_manifest_json: Option<&str>,
+) -> Result<PreparedTechnosCartridge, String> {
+    // Layer 1: Direct self-describing `TSF1` binary cartridge (`.tsf`).
+    let mut magic = [0u8; 8];
+    let head_ok = reader.read_exact(&mut magic).is_ok();
+    reader
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| format!("无法重置文件流位置：{e}"))?;
+    if head_ok && &magic == CACHE_MAGIC {
+        let mut all = Vec::new();
+        reader
+            .read_to_end(&mut all)
+            .map_err(|e| format!("读取 TSF1 卡带文件失败：{e}"))?;
+        return PreparedTechnosCartridge::decode(&all);
+    }
+
+    let mut archive = zip::ZipArchive::new(reader)
+        .map_err(|e| format!("无法解析 ZIP / TSF1 文件 `{filename}`：{e}"))?;
 
     let mut by_name: HashMap<String, ZipFileEntry> = HashMap::new();
+    let mut embedded_manifest: Option<String> = None;
+    let mut embedded_tsf: Option<Vec<u8>> = None;
+
     for i in 0..archive.len() {
         let mut f = archive
             .by_index(i)
@@ -247,13 +334,37 @@ pub fn prepare_from_reader<R: Read + Seek>(
             .next()
             .unwrap_or(&raw_name)
             .to_ascii_lowercase();
-        let mut bytes = Vec::with_capacity(f.size().min(16 * 1024 * 1024) as usize);
+        let mut bytes = Vec::with_capacity(f.size().min(24 * 1024 * 1024) as usize);
         f.read_to_end(&mut bytes)
             .map_err(|e| format!("解压 `{raw_name}` 失败：{e}"))?;
+
+        if (base.ends_with(".tsf") || base.ends_with(".tsf1")) && bytes.starts_with(CACHE_MAGIC) {
+            embedded_tsf = Some(bytes);
+            continue;
+        }
+        if matches!(base.as_str(), "technos-manifest.json" | "manifest.json") {
+            if let Ok(text) = String::from_utf8(bytes) {
+                embedded_manifest = Some(text);
+            }
+            continue;
+        }
+
         let crc = crc32fast::hash(&bytes);
         by_name.insert(base, ZipFileEntry { crc, bytes });
     }
 
+    // Layer 1b: Embedded `.tsf` (`TSF1`) inside ZIP.
+    if let Some(raw_tsf) = embedded_tsf {
+        return PreparedTechnosCartridge::decode(&raw_tsf);
+    }
+
+    // Layer 2: External or embedded declarative `technos-manifest/v1` JSON.
+    if let Some(json) = external_manifest_json.or(embedded_manifest.as_deref()) {
+        let manifest = TechnosManifest::parse(json, filename)?;
+        return assemble_from_manifest(&manifest, &by_name);
+    }
+
+    // Layer 3: Built-in Shadow Force catalog (US v2 / World v3 / Japan v2).
     // Locate the 4 interleaved 68000 program ROMs (US v2, World v3, or Japan v2).
     let (p0_even, p0_odd, p1_even, p1_odd, region_label, config) = if let (
         Some(e0),
@@ -383,6 +494,7 @@ pub fn prepare_from_reader<R: Read + Seek>(
 
     Ok(PreparedTechnosCartridge {
         config,
+        preview_hint: PreviewHint::DEFAULT,
         rom_hash,
         default_id: "technos-shadfrce".into(),
         default_name: "街机 · 变身忍者".into(),
@@ -390,6 +502,82 @@ pub fn prepare_from_reader<R: Read + Seek>(
         default_desc: format!(
             "1993 Technos Japan 经典赛博忍者横版清版街机（《变身忍者 / Shadow Force》{region_label}，支持凭依变身与必杀连招）"
         ),
+        main_rom: Arc::from(main_rom),
+        sound_rom: Arc::from(sound_rom),
+        chars_rom: Arc::from(chars_rom),
+        sprites_rom: Arc::from(sprites_rom),
+        tiles_rom: Arc::from(tiles_rom),
+        oki_rom: Arc::from(oki_rom),
+    })
+}
+
+#[cfg(feature = "rom-loader")]
+fn assemble_from_manifest(
+    manifest: &TechnosManifest,
+    by_name: &HashMap<String, ZipFileEntry>,
+) -> Result<PreparedTechnosCartridge, String> {
+    let load_reg = |reg: &ManifestRegion, label: &str| -> Result<Vec<u8>, String> {
+        let mut buf = vec![0u8; reg.size];
+        for chunk in &reg.chunks {
+            let found = chunk
+                .crc
+                .and_then(|crc| by_name.values().find(|e| e.crc == crc).map(|e| e.bytes.as_slice()))
+                .or_else(|| {
+                    chunk
+                        .names
+                        .iter()
+                        .find_map(|n| by_name.get(n).map(|e| e.bytes.as_slice()))
+                });
+            let Some(bytes) = found else {
+                return Err(format!(
+                    "manifest 缺少 Technos {label} ROM 分片 ({})",
+                    chunk.names.first().map(String::as_str).unwrap_or("crc-only")
+                ));
+            };
+            if chunk.src_offset >= bytes.len() {
+                continue;
+            }
+            let slice = match chunk.length {
+                Some(len) => &bytes[chunk.src_offset..(chunk.src_offset + len).min(bytes.len())],
+                None => &bytes[chunk.src_offset..],
+            };
+            match chunk.interleave_odd {
+                None => {
+                    if chunk.offset < buf.len() {
+                        let end = (chunk.offset + slice.len()).min(buf.len());
+                        buf[chunk.offset..end].copy_from_slice(&slice[..end - chunk.offset]);
+                    }
+                }
+                Some(is_odd) => {
+                    let base = (chunk.offset & !1) + usize::from(is_odd);
+                    for (i, &b) in slice.iter().enumerate() {
+                        let pos = base + i * 2;
+                        if pos < buf.len() {
+                            buf[pos] = b;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(buf)
+    };
+
+    let main_rom = load_reg(&manifest.main, "main")?;
+    let sound_rom = load_reg(&manifest.sound, "sound")?;
+    let chars_rom = load_reg(&manifest.chars, "chars")?;
+    let sprites_rom = load_reg(&manifest.sprites, "sprites")?;
+    let tiles_rom = load_reg(&manifest.tiles, "tiles")?;
+    let oki_rom = load_reg(&manifest.oki, "oki")?;
+    let rom_hash = fnv1a_64(&[&main_rom, &sound_rom, &chars_rom, &oki_rom]);
+
+    Ok(PreparedTechnosCartridge {
+        config: manifest.config,
+        preview_hint: manifest.preview_hint,
+        rom_hash,
+        default_id: manifest.id.clone(),
+        default_name: manifest.name.clone(),
+        default_label: manifest.label.clone(),
+        default_desc: manifest.description.clone(),
         main_rom: Arc::from(main_rom),
         sound_rom: Arc::from(sound_rom),
         chars_rom: Arc::from(chars_rom),
@@ -530,6 +718,7 @@ pub fn build_demo_cartridge() -> PreparedTechnosCartridge {
 
     PreparedTechnosCartridge {
         config: TechnosBoardConfig::default(),
+        preview_hint: PreviewHint::DEFAULT,
         rom_hash,
         default_id: ENGINE_THEME_ID.into(),
         default_name: "街机 · Technos 模拟器".into(),
@@ -541,5 +730,77 @@ pub fn build_demo_cartridge() -> PreparedTechnosCartridge {
         sprites_rom: Arc::from(sprites_rom),
         tiles_rom: Arc::from(tiles_rom),
         oki_rom: Arc::from(oki_rom),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tsf1_v2_roundtrips_preview_hint() {
+        let mut demo = build_demo_cartridge();
+        demo.preview_hint = PreviewHint {
+            coin_frame: Some(120),
+            sample_start: 500,
+            max_frames: 700,
+            sample_step: 15,
+        };
+        let enc = demo.encode();
+        let dec = PreparedTechnosCartridge::decode(&enc).unwrap();
+        assert_eq!(dec.preview_hint, demo.preview_hint);
+        assert_eq!(dec.default_id, demo.default_id);
+        assert_eq!(dec.main_rom, demo.main_rom);
+    }
+
+    #[cfg(feature = "rom-loader")]
+    #[test]
+    fn prepares_direct_tsf_and_embedded_manifest_zip() {
+        use std::io::{Cursor, Write};
+
+        let mut demo = build_demo_cartridge();
+        demo.default_id = "technos-direct-pkg".into();
+        let tsf_bytes = demo.encode();
+        let loaded = prepare_from_reader(Cursor::new(tsf_bytes), "custom.tsf").unwrap();
+        assert_eq!(loaded.default_id, "technos-direct-pkg");
+
+        // Unlisted ZIP with embedded technos-manifest.json
+        let mut zip_buf = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut zip_buf);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            let manifest = r#"{
+              "schema": "technos-manifest/v1",
+              "id": "technos-homebrew",
+              "name": "街机 · Technos 自制测试",
+              "label": "HOMEBREW",
+              "board": { "six_button": true, "default_dsw1": "0xFE", "default_dsw2": "0xFB" },
+              "preview": { "sample_start": 10, "max_frames": 30, "sample_step": 10 },
+              "regions": {
+                "main": { "size": "0x100000", "chunks": [
+                  { "file": "m68k_e.bin", "offset": "0x00000", "interleave": "even" },
+                  { "file": "m68k_o.bin", "offset": "0x00001", "interleave": "odd" }
+                ]},
+                "sound": { "size": "0x10000", "chunks": [{ "file": "z80.bin", "offset": 0 }] }
+              }
+            }"#;
+            zw.start_file("technos-manifest.json", opts).unwrap();
+            zw.write_all(manifest.as_bytes()).unwrap();
+            let even: Vec<u8> = demo.main_rom.iter().step_by(2).copied().collect();
+            let odd: Vec<u8> = demo.main_rom.iter().skip(1).step_by(2).copied().collect();
+            zw.start_file("m68k_e.bin", opts).unwrap();
+            zw.write_all(&even).unwrap();
+            zw.start_file("m68k_o.bin", opts).unwrap();
+            zw.write_all(&odd).unwrap();
+            zw.start_file("z80.bin", opts).unwrap();
+            zw.write_all(&demo.sound_rom).unwrap();
+            zw.finish().unwrap();
+        }
+        zip_buf.set_position(0);
+        let cart = prepare_from_reader(zip_buf, "homebrew.zip").unwrap();
+        assert_eq!(cart.default_id, "technos-homebrew");
+        assert_eq!(cart.preview_hint.max_frames, 30);
+        assert_eq!(cart.main_rom, demo.main_rom);
     }
 }

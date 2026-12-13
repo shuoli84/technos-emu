@@ -6,13 +6,14 @@
 //! - Sound Chips: Yamaha YM2151 (OPM) @ `3.579545 MHz` + OKI MSM6295 @ `1.6869 MHz` (Pin 7 HIGH)
 //! - Video: Technos TJ-002/004/005 (`320 × 240`, BG1 + BG0 + 512 buffered sprites + FG + 16,384 xBGR555 palette).
 
+pub mod manifest;
 pub mod oki6295;
 pub mod rom;
 pub mod sound;
 pub mod video;
 pub mod ym2151;
 
-pub use rom::{PreparedTechnosCartridge, TechnosBoardConfig};
+pub use rom::{PreparedTechnosCartridge, PreviewHint, TechnosBoardConfig};
 pub use sound::SAMPLE_RATE;
 pub use video::{SCREEN_H, SCREEN_W};
 

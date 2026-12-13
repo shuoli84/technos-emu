@@ -25,13 +25,16 @@
 
 | Feature | 附加依赖 | 说明 |
 | --- | --- | --- |
-| `default`（空） | `r68k`, `z80emu` | 完整模拟器核心、`TSF1` 二进制缓存编解码与开源演示板，适合嵌入 WASM 运行时 |
-| `rom-loader` | `crc32fast`, `zip` | 启用流式 MAME `.zip` ROM 解析（CRC32 + 文件名匹配）与 16-bit 大端字节交织拼装 |
+| `default`（空） | `r68k`, `z80emu` | 完整模拟器核心、`technos-manifest/v1` 零依赖 JSON 解析器、`TSF1` v1/v2 二进制缓存编解码与开源演示板 |
+| `rom-loader` | `crc32fast`, `zip` | 启用免改引擎动态加载器：直接 `.tsf` 卡带、外置/内嵌 `technos-manifest.json` 与内置《变身忍者》三版映射 |
 
-目前已内置 ROM 清单映射的游戏（需用户自行提供合法 ROM）：
-- `shadfrceu.zip` / `shadfrce.zip` — *Shadow Force (US, Version 2)*（美版 6 键《变身忍者》）
-- `shadfrce.zip` — *Shadow Force (World, Version 3)*（世界版 3 键）
-- `shadfrcej.zip` — *Shadow Force - Henshin Ninja (Japan, Version 2)*（日版 3 键）
+## 动态加载架构（新增/改版游戏无需修改模拟器）
+
+`rom::prepare_from_reader` 与 `rom::prepare_from_reader_with_manifest` 按以下优先级加载游戏：
+
+1. **自描述二进制卡带 `.tsf`（`TSF1` v2）**：内置板卡配置、预览抓取参数与完整 ROM 段，可直接挂载或放入 `.zip` 内。
+2. **声明式清单 `technos-manifest.json` / `manifest.json`（`technos-manifest/v1`）**：随 ROM 打包进 `.zip` 或由宿主外部注入，支持自定义 `board`、`preview` 与 `regions`（`main`/`sound`/`chars`/`sprites`/`tiles`/`oki`，支持 `flat`/`even`/`odd` 分片拼装），新增游戏、汉化版或改版均无需重新编译模拟器。
+3. **内置《变身忍者》原版表**：支持 `shadfrceu`（美版 6 键）、`shadfrce`（世界版 3 键）、`shadfrcej`（日版 3 键），CRC 匹配失败时自动按文件名兜底。
 
 ## 快速上手
 
